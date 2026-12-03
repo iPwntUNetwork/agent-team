@@ -100,6 +100,46 @@ server, LM Studio, Azure-style proxies… See `example.env` for every option
 Every run also writes a timestamped log to `logs/run-*.log`, with a colourless
 event trail of every manager and worker decision.
 
+### Resuming after a crash, outage or failure
+
+Progress is saved to `logs/.agent_team_state.json` before and after every task.
+It is written atomically, so a Ctrl-C, endpoint outage, failed task or killed
+process always leaves an accurate record. Continue with:
+
+```bash
+python agent_team.py run --resume     # skips verified tasks, continues at the first unfinished one
+python agent_team.py status           # shows each task's state and the next unfinished task
+```
+
+- A task is skipped only if it was verified **and** its evidence still holds:
+  the log still exists at `MIN_LOG_BYTES` or more, every `expects:` file is
+  still there, and the task file hasn't been edited since. Otherwise it re-runs,
+  and the console says why.
+- Tasks that were `failed`, `skipped`, `interrupted`, `error` or still marked
+  `running` (hard kill) are run again.
+- **A cut-off task continues where it stopped.** The worker's conversation is
+  saved to `logs/.checkpoints/<id>.worker.json` after every completed round, so
+  a long build (say `WORKER_MAX_ROUNDS=100`) killed at round 90 picks up at
+  round 91 with all of its earlier context, not at round 1:
+  - the worker gets the restored conversation plus a note saying where it was
+    cut off, and a fresh round budget;
+  - the manager is told the worker is resuming, and the worker's report
+    includes `worker_resumed_from_round`. The final check runs as usual;
+  - only the first hand-off to the worker continues the old conversation;
+    manager retries start fresh;
+  - the checkpoint is deleted once the worker finishes. It's ignored (with a
+    warning) if the task file was edited, and a plain `run` without `--resume`
+    discards it and starts fresh;
+  - inline images aren't stored, and the worker can `read_image` again.
+    `WORKER_CHECKPOINTS=false` turns the whole feature off.
+- With checkpoints off, or for tasks that were never checkpointed, the manager
+  is told `work/` and the log may hold partial output, so the worker inspects
+  and finishes it instead of starting blind or trusting it.
+- `--resume` combines with `--tasks`, `--start` and `--max-tasks`. A failed or
+  interrupted run prints the resume command.
+- A verified chat build of a queued task (`--chat … --task p03`) also counts,
+  so you can fix a stuck task in chat and then `run --resume`.
+
 ## Writing tasks
 
 `tasks/P01.md`:
@@ -163,16 +203,75 @@ Sizes, quality, the multipart field name (`image` vs `image[]` on some servers)
 and the response format are all configurable in `.env`. Generated files land in
 `work/` — the tool never writes to `ref/`.
 
+## Interactive chat
+
+Talk to either agent directly and have it build things live, using exactly the
+same tools, sandbox and verification gate as `run`:
+
+```bash
+python agent_team.py --chat              # asks: manager or worker?
+python agent_team.py --chat worker       # hands-on: the worker builds for you
+python agent_team.py --chat manager      # the manager delegates to the worker and verifies
+python agent_team.py --chat worker --task p01   # work on a queued task conversationally
+python agent_team.py chat manager --simulate    # subcommand form; offline dry run
+```
+
+Every tool call is executed for real and its result goes back to the model, and
+the console shows the same trail as a queued run:
+
+```
+you › add a levelled logger under work/proteus/internal/log
+2026-12-02 14:28:08 [worker] chat-20261202-142801 → read_file({"path": "work/proteus/go.mod"})
+2026-12-02 14:28:15 [worker] chat-20261202-142801 → run_shell({"command": "cd work/proteus && go build ./..."})
+2026-12-02 14:28:43 [worker] chat-20261202-142801 → write_file({"path": "work/proteus/internal/log/level.go", "content": "package log\n…)
+2026-12-02 14:28:55 [worker] chat-20261202-142801 → finish_task({"summary": "logger added, go build passes", "status": "done"})
+2026-12-02 14:28:55 [ok] chat-20261202-142801 verified — log and work/ output confirmed
+2026-12-02 14:28:55 [worker] chat-20261202-142801 ⇢ reply
+  finish_task (done): logger added, go build passes
+you ›
+```
+
+- **Worker chat** — the worker answers questions in plain prose (that ends its
+  turn) or works with its full tool set. When it calls `finish_task`, the
+  deterministic gate runs (log present and substantial, `work/` output or the
+  task's `expects:`), and the result is reported to you *and* to the worker on
+  your next message.
+- **Manager chat** — the manager still never builds anything itself: it
+  delegates with `send_task_to_worker` (a full worker run, nested in the trail
+  as `[worker]` lines), inspects the evidence, and returns a verdict. A `pass`
+  that fails the gate, or a `retry`, is fed back automatically for up to
+  `MAX_TASK_ATTEMPTS` attempts — the same loop `run` uses.
+- **Session identity** — with `--task p01` the session id, log
+  (`logs/p01.log`) and deliverable checks are the task's own. Otherwise the
+  session is `chat-<timestamp>` (or `--session NAME`), logs to
+  `logs/<session>.log`, and your messages are the brief. The transcript is
+  mirrored to `logs/<session>.chat.md`; console output also goes to the usual
+  `logs/run-*.log`.
+- **Commands** — `/help`, `/status` (work/ files and log state), `/reset`
+  (fresh conversation, files kept), `/exit` or Ctrl-D. End a line with `\` to
+  keep typing.
+- **Cut-offs keep progress** — Ctrl-C or an endpoint error mid-turn keeps every
+  completed tool round in the conversation and drops only the unfinished one,
+  so a long build (`WORKER_MAX_ROUNDS=100`) keeps its context. Type `continue`
+  and the agent is told where it stopped. Files already written stay on disk.
+- **Scripting** — `-m "message"` (repeatable) sends messages non-interactively
+  and exits: `0` all builds verified, `1` a build was not verified, `3`
+  endpoint failure. Piped stdin also works.
+- A worker chat only needs (and preflights) the worker endpoint; a manager chat
+  needs both. An endpoint failure mid-chat abandons that turn but keeps the
+  session open.
+
 ## CLI
 
 | command | what it does |
 | --- | --- |
-| `run` | execute the queue (`--tasks`, `--start`, `--max-tasks`, `--attempts`, `--simulate`, `--no-preflight`) |
+| `run` | execute the queue (`--tasks`, `--start`, `--max-tasks`, `--attempts`, `--simulate`, `--no-preflight`, `--resume`) |
 | `doctor` | validate folders, prompts, endpoints, keys; `--ping` calls `/v1/models` |
-| `status` | show tasks, log sizes, expected deliverables and current `work/` contents |
+| `status` | show tasks, verified/unfinished state, log sizes, expected deliverables, `work/` contents and the next task to resume |
 | `new-task` | scaffold the next task file |
 | `init` | create folders and copy `example.env` → `.env` |
 | `selftest` | offline end-to-end test of the manager → worker → verify pipeline |
+| `--chat [manager\|worker]` / `chat` | interactive session (`--task`, `--session`, `-m`, `--simulate`, `--no-preflight`, `--attempts`) — see [Interactive chat](#interactive-chat) |
 
 Global flags: `--root <dir>`, `--verbose`, `--quiet`, `--version`.
 
@@ -186,7 +285,8 @@ example.env            all configuration, documented
 .env                   your keys (git-ignored)
 tasks/                 p01.md, p02.md, p03.md … the queue
 ref/                   reference inputs: master images, source, briefs
-logs/                  p01.log, p02.log … + run-*.log
+logs/                  p01.log, p02.log … + run-*.log, <session>.chat.md,
+                       .agent_team_state.json, .checkpoints/ (resume data)
 work/                  everything the agents produce
 ```
 
@@ -201,6 +301,10 @@ python agent_team.py selftest             # full pipeline in a temp project
 and drives a complete run through it, covering the real HTTP client, tool
 calling, multipart `/v1/images/edits` with a master image, base64 saving and the
 multimodal chat image fallback — all without keys or internet access.
+`tests/test_chat.py` does the same for `--chat`: a scripted server drives worker
+and manager conversations over real HTTP and the tests assert that the tool
+calls execute, their results return to the model, the gate runs, and the
+console trail matches `run`.
 
 The shipped example queue is real work, not fixtures: `ref/master.py` contains
 deliberate defects for P01/P02 to find and fix, and `ref/master_image.png` is a
