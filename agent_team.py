@@ -76,7 +76,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Callable, Iterable, Sequence
 
-__version__ = "1.2.0"
+__version__ = "1.3.0"
 
 # ---------------------------------------------------------------------------
 # Small helpers: console output, ids, natural sorting
@@ -124,6 +124,13 @@ def run_stamp() -> str:
 def short(text: str, limit: int = 160) -> str:
     text = " ".join(str(text).split())
     return text if len(text) <= limit else text[: limit - 1] + "…"
+
+
+def log_tool_call(
+    reporter: "Reporter", role: str, task_id: str, name: str, arguments: dict[str, Any]
+) -> None:
+    """Emit the one canonical tool-call line used by run and interactive chat."""
+    reporter.event(role, f"{task_id} → {name}({short(json.dumps(arguments), 110)})")
 
 
 def natural_key(path: Path) -> list[Any]:
@@ -393,6 +400,7 @@ class Config:
     require_work_output: bool = True
     continue_on_failure: bool = False
     allow_shell: bool = True
+    worker_checkpoints: bool = True
     shell_timeout: float = 300.0
     max_history_chars: int = 120000
     preflight: bool = True
@@ -446,6 +454,7 @@ class Config:
             require_work_output=env_bool("REQUIRE_WORK_OUTPUT", True),
             continue_on_failure=env_bool("CONTINUE_ON_FAILURE", False),
             allow_shell=env_bool("ALLOW_SHELL", True),
+            worker_checkpoints=env_bool("WORKER_CHECKPOINTS", True),
             shell_timeout=env_float("SHELL_TIMEOUT", 300.0),
             max_history_chars=env_int("MAX_HISTORY_CHARS", 120000),
             preflight=env_bool("PREFLIGHT_CHECK", True),
@@ -487,6 +496,7 @@ class Config:
             f"{'attempts'.ljust(w)} {self.max_task_attempts}",
             f"{'worker rounds'.ljust(w)} {self.max_rounds_worker}",
             f"{'manager rounds'.ljust(w)} {self.max_rounds_manager}",
+            f"{'worker checkpoints'.ljust(w)} {'on' if self.worker_checkpoints else 'off'}",
             f"{'shell tools'.ljust(w)} {'enabled' if self.allow_shell else 'disabled'}",
             f"{'streaming'.ljust(w)} manager={'on' if self.manager.stream else 'off'} "
             f"worker={'on' if self.worker.stream else 'off'}",
@@ -2025,6 +2035,55 @@ class WorkerResult:
     rounds: int
     error: str = ""
     tool_events: list[str] = field(default_factory=list)
+    resumed_from: int = 0  # rounds restored from a checkpoint (0 = fresh start)
+
+
+CHECKPOINT_DIR_NAME = ".checkpoints"
+
+
+def worker_checkpoint_path(cfg: Config, task: Task) -> Path:
+    return cfg.logs_dir / CHECKPOINT_DIR_NAME / f"{task.id}.worker.json"
+
+
+def load_worker_checkpoint(cfg: Config, task: Task) -> tuple[dict[str, Any] | None, str]:
+    """Return (checkpoint, reason). The checkpoint is None when absent or unusable."""
+    path = worker_checkpoint_path(cfg, task)
+    if not path.is_file():
+        return None, "no checkpoint"
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None, "checkpoint is unreadable"
+    history = data.get("history") if isinstance(data, dict) else None
+    if not isinstance(history, list) or len(history) < 2:
+        return None, "checkpoint has no conversation"
+    if data.get("fingerprint") != task_fingerprint(task):
+        return None, f"{cfg.tasks_dir.name}/{task.path.name} changed since the checkpoint was saved"
+    return data, ""
+
+
+def discard_worker_checkpoint(cfg: Config, task: Task) -> None:
+    try:
+        worker_checkpoint_path(cfg, task).unlink()
+    except OSError:
+        pass
+
+
+def _checkpoint_safe(history: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Copy of the history with inline images replaced by a placeholder (keeps files small)."""
+    out: list[dict[str, Any]] = []
+    for msg in history:
+        content = msg.get("content")
+        if isinstance(content, list):
+            parts = []
+            for part in content:
+                if isinstance(part, dict) and part.get("type") == "image_url":
+                    parts.append({"type": "text", "text": "[image omitted from checkpoint — use read_image again if needed]"})
+                else:
+                    parts.append(part)
+            msg = {**msg, "content": parts}
+        out.append(msg)
+    return out
 
 
 class WorkerAgent:
@@ -2049,6 +2108,11 @@ class WorkerAgent:
         self.system_prompt = system_prompt
         self.log_path = cfg.logs_dir / task.log_path_name
         self.history: list[dict[str, Any]] = []
+        # Set by the orchestrator: save the conversation after every round so a
+        # cut-off task can continue where it stopped (``run --resume``).
+        self.checkpoint_path: Path | None = None
+        self.resumed_from = 0
+        self._checkpoint_rounds = 0
 
     # -- prompt ----------------------------------------------------------
     def build_system_prompt(self) -> str:
@@ -2092,86 +2156,183 @@ class WorkerAgent:
         )
 
     # -- main loop -------------------------------------------------------
-    def run(self, instructions: str = "") -> WorkerResult:
+    def begin(self, instructions: str = "") -> None:
+        """Start a fresh worker conversation (used by batch runs and chat)."""
         self.history = [
             {"role": "system", "content": self.build_system_prompt()},
             {"role": "user", "content": self.first_user_message(instructions)},
         ]
-        events: list[str] = []
-        summary = ""
-        status = "done"
-        finalised = False
-        nudges = 0
+        self._reset_counters()
 
-        for round_no in range(1, self.cfg.max_rounds_worker + 1):
-            if trim_history(self.history, self.cfg.max_history_chars) > self.cfg.max_history_chars:
-                self.reporter.debug(
-                    f"worker {self.task.id}: history still {self.cfg.max_history_chars}+ "
-                    "chars after trimming (recent turns preserved)"
-                )
-            message = self.client.chat(self.history, tools=WORKER_TOOLS)
-            calls = normalise_tool_calls(message)
-            content = _text_of(message.get("content"))
-            assistant: dict[str, Any] = {"role": "assistant", "content": content}
-            if message.get("tool_calls"):
-                assistant["tool_calls"] = message["tool_calls"]
-            self.history.append(assistant)
+    def _reset_counters(self) -> None:
+        self._events: list[str] = []
+        self._summary = ""
+        self._status = "done"
+        self.finalised = False
+        self._nudges = 0
+        self._round_no = 0
 
-            if not calls:
-                self.reporter.debug(f"worker {self.task.id}: prose only, nudging")
-                nudges += 1
-                if nudges > 2:
-                    summary = short(content, 400)
-                    break
-                self.history.append(
-                    {
-                        "role": "user",
-                        "content": (
-                            "Continue with tool calls. When the work is complete, write the "
-                            "log and call finish_task(status='done', summary=...)."
-                        ),
-                    }
-                )
-                continue
+    def resume(self, checkpoint: dict[str, Any], instructions: str = "") -> None:
+        """Continue a conversation that was cut off, from its last completed round.
 
-            attachments: list[Path] = []
-            finished_here = False
-            for call in calls:
-                name, args = call["name"], call["arguments"]
-                self.reporter.event("worker", f"{self.task.id} → {name}({short(json.dumps(args), 110)})")
-                events.append(name)
-                try:
-                    result, attach = self.dispatch(name, args)
-                except ToolError as exc:
-                    result, attach = f"ERROR: {exc}", []
-                except EndpointError as exc:
-                    result, attach = f"ERROR (endpoint): {exc}", []
-                except Exception as exc:  # noqa: BLE001 - surface everything to the model
-                    self.reporter.debug(traceback.format_exc())
-                    result, attach = f"ERROR ({type(exc).__name__}): {exc}", []
-                attachments.extend(attach)
-                self.history.append(
-                    {"role": "tool", "tool_call_id": call["id"], "content": short(result, self.cfg.tool_result_max_chars)}
-                )
-                if name == "finish_task":
-                    summary = str(args.get("summary") or "").strip() or "worker finished"
-                    status = str(args.get("status") or "done")
-                    finalised = True
-                    finished_here = True
-            if attachments:
-                self._attach_images(attachments)
-            if finished_here:
-                break
-        else:
-            summary = "worker exceeded the maximum number of rounds without finishing"
-
-        return WorkerResult(
-            finalised=finalised,
-            status=status,
-            summary=summary,
-            rounds=min(round_no, self.cfg.max_rounds_worker),
-            tool_events=events,
+        The saved history is restored with a freshly built system prompt, and a
+        note tells the model what happened. The round budget starts again: being
+        cut off by an outage or Ctrl-C is not the worker's fault.
+        """
+        history = [m for m in checkpoint.get("history", []) if isinstance(m, dict)]
+        self._reset_counters()
+        self.resumed_from = int(checkpoint.get("rounds") or 0)
+        self._checkpoint_rounds = self.resumed_from
+        self._events = [str(e) for e in checkpoint.get("events") or []]
+        extra = (
+            f"\n\nMANAGER INSTRUCTIONS FOR THIS ATTEMPT:\n{instructions.strip()}"
+            if instructions.strip() else ""
         )
+        self.history = [{"role": "system", "content": self.build_system_prompt()}] + [
+            m for m in history if m.get("role") != "system"
+        ]
+        self.history.append(
+            {
+                "role": "user",
+                "content": (
+                    f"RESUMED: the run was cut off after {self.resumed_from} completed round(s) of "
+                    f"this conversation (checkpoint saved {checkpoint.get('saved', 'earlier')}). "
+                    "Everything above really happened and its files are on disk; anything you "
+                    "were doing after the last tool result did not happen. Re-check the last "
+                    "files you were working on, then continue the task from where you stopped. "
+                    "Write/extend the log and call finish_task when done."
+                    f"{extra}"
+                ),
+            }
+        )
+
+    def save_checkpoint(self) -> None:
+        if self.checkpoint_path is None:
+            return
+        payload = {
+            "version": 1,
+            "task_id": self.task.id,
+            "fingerprint": task_fingerprint(self.task),
+            "saved": now_stamp(),
+            "rounds": self._checkpoint_rounds + self._round_no,
+            "events": self._events,
+            "history": _checkpoint_safe(self.history),
+        }
+        tmp = self.checkpoint_path.with_name(self.checkpoint_path.name + ".tmp")
+        try:
+            self.checkpoint_path.parent.mkdir(parents=True, exist_ok=True)
+            tmp.write_text(json.dumps(payload, default=str), encoding="utf-8")
+            os.replace(tmp, self.checkpoint_path)
+        except OSError as exc:
+            self.reporter.debug(f"worker {self.task.id}: checkpoint not saved: {exc}")
+
+    def clear_checkpoint(self) -> None:
+        if self.checkpoint_path is not None:
+            try:
+                self.checkpoint_path.unlink()
+            except OSError:
+                pass
+
+    def model_turn(self) -> tuple[str, list[dict[str, Any]]]:
+        """Ask the model for its next message and record it in the history."""
+        if trim_history(self.history, self.cfg.max_history_chars) > self.cfg.max_history_chars:
+            self.reporter.debug(
+                f"worker {self.task.id}: history still {self.cfg.max_history_chars}+ "
+                "chars after trimming (recent turns preserved)"
+            )
+        message = self.client.chat(self.history, tools=WORKER_TOOLS)
+        calls = normalise_tool_calls(message)
+        content = _text_of(message.get("content"))
+        assistant: dict[str, Any] = {"role": "assistant", "content": content}
+        if message.get("tool_calls"):
+            assistant["tool_calls"] = message["tool_calls"]
+        self.history.append(assistant)
+        return content, calls
+
+    def execute(self, calls: list[dict[str, Any]]) -> bool:
+        """Run every tool call for real and feed the results back. True on finish_task."""
+        attachments: list[Path] = []
+        finished_here = False
+        for call in calls:
+            name, args = call["name"], call["arguments"]
+            log_tool_call(self.reporter, "worker", self.task.id, name, args)
+            self._events.append(name)
+            try:
+                result, attach = self.dispatch(name, args)
+            except ToolError as exc:
+                result, attach = f"ERROR: {exc}", []
+            except EndpointError as exc:
+                result, attach = f"ERROR (endpoint): {exc}", []
+            except Exception as exc:  # noqa: BLE001 - surface everything to the model
+                self.reporter.debug(traceback.format_exc())
+                result, attach = f"ERROR ({type(exc).__name__}): {exc}", []
+            attachments.extend(attach)
+            self.history.append(
+                {"role": "tool", "tool_call_id": call["id"], "content": short(result, self.cfg.tool_result_max_chars)}
+            )
+            if name == "finish_task":
+                self._summary = str(args.get("summary") or "").strip() or "worker finished"
+                self._status = str(args.get("status") or "done")
+                self.finalised = True
+                finished_here = True
+        if attachments:
+            self._attach_images(attachments)
+        return finished_here
+
+    def step(self) -> bool:
+        """Run one batch-mode model turn, executing every requested tool. True when finished."""
+        if self.finalised:
+            return True
+        if self._round_no >= self.cfg.max_rounds_worker:
+            self._summary = "worker exceeded the maximum number of rounds without finishing"
+            return True
+        self._round_no += 1
+        content, calls = self.model_turn()
+
+        if not calls:
+            self.reporter.debug(f"worker {self.task.id}: prose only, nudging")
+            self._nudges += 1
+            if self._nudges > 2:
+                self._summary = short(content, 400)
+                return True
+            self.history.append(
+                {
+                    "role": "user",
+                    "content": (
+                        "Continue with tool calls. When the work is complete, write the "
+                        "log and call finish_task(status='done', summary=...)."
+                    ),
+                }
+            )
+            self.save_checkpoint()
+            return False
+        finished = self.execute(calls)
+        if not finished:
+            self.save_checkpoint()
+        return finished
+
+    def result(self) -> WorkerResult:
+        return WorkerResult(
+            finalised=self.finalised,
+            status=self._status,
+            summary=self._summary,
+            rounds=min(self._round_no, self.cfg.max_rounds_worker),
+            tool_events=self._events,
+            resumed_from=self.resumed_from,
+        )
+
+    def run(self, instructions: str = "", checkpoint: dict[str, Any] | None = None) -> WorkerResult:
+        if checkpoint:
+            self.resume(checkpoint, instructions)
+        else:
+            self.begin(instructions)
+        while not self.step():
+            pass
+        # The conversation ended normally (finished, out of rounds, or gave up):
+        # there is nothing left to resume. Exceptions (Ctrl-C, endpoint outage,
+        # a killed process) skip this, so the last checkpoint survives.
+        self.clear_checkpoint()
+        return self.result()
 
     def _attach_images(self, paths: Sequence[Path]) -> None:
         parts: list[dict[str, Any]] = [
@@ -2226,6 +2387,10 @@ class WorkerAgent:
         if name == "append_log":
             content = str(args.get("content") or "")
             return self._write_log(content, append=True), []
+        if name == "finish_task":
+            status = str(args.get("status") or "done")
+            summary = str(args.get("summary") or "").strip()
+            return f"finish recorded: {status}" + (f" — {summary}" if summary else ""), []
         raise ToolError(f"unknown tool: {name}")
 
     def _list_dir(self, raw: str, recursive: bool) -> str:
@@ -2415,18 +2580,61 @@ class ManagerAgent:
             {"role": "user", "content": queue_context},
         ]
 
+    def model_turn(self) -> tuple[str, list[dict[str, Any]]]:
+        """Ask the model for its next message and record it in the history."""
+        trim_history(self.history, self.cfg.max_history_chars)
+        message = self.client.chat(self.history, tools=MANAGER_TOOLS)
+        calls = normalise_tool_calls(message)
+        content = _text_of(message.get("content"))
+        assistant: dict[str, Any] = {"role": "assistant", "content": content}
+        if message.get("tool_calls"):
+            assistant["tool_calls"] = message["tool_calls"]
+        self.history.append(assistant)
+        return content, calls
+
+    def execute(self, calls: list[dict[str, Any]]) -> None:
+        """Run every tool call for real (including worker delegation) and feed results back."""
+        attachments: list[Path] = []
+        for call in calls:
+            name, args = call["name"], call["arguments"]
+            log_tool_call(self.reporter, "manager", self.task.id, name, args)
+            try:
+                result, attach = self.dispatch(name, args)
+            except ToolError as exc:
+                result, attach = f"ERROR: {exc}", []
+            except EndpointError:
+                # Endpoint failures are infrastructure, not the model's fault:
+                # never let the manager "explain" them away or burn task attempts.
+                raise
+            except Exception as exc:  # noqa: BLE001
+                self.reporter.debug(traceback.format_exc())
+                result, attach = f"ERROR ({type(exc).__name__}): {exc}", []
+            attachments.extend(attach)
+            self.history.append(
+                {"role": "tool", "tool_call_id": call["id"], "content": short(result, self.cfg.tool_result_max_chars)}
+            )
+        if attachments:
+            parts: list[dict[str, Any]] = [{"type": "text", "text": "Attached image(s):"}]
+            for path in attachments[:4]:
+                try:
+                    parts.append(
+                        {
+                            "type": "image_url",
+                            "image_url": {
+                                "url": attachment_data_url(
+                                    path, self.cfg.attach_max_dim, self.cfg.attach_jpeg_quality
+                                )
+                            },
+                        }
+                    )
+                except OSError:
+                    pass
+            self.history.append({"role": "user", "content": parts})
+
     def attempt(self, attempt: int) -> ManagerVerdict:
         self.verdict = ManagerVerdict("none")
         for _ in range(1, self.cfg.max_rounds_manager + 1):
-            trim_history(self.history, self.cfg.max_history_chars)
-            message = self.client.chat(self.history, tools=MANAGER_TOOLS)
-            calls = normalise_tool_calls(message)
-            content = _text_of(message.get("content"))
-            assistant: dict[str, Any] = {"role": "assistant", "content": content}
-            if message.get("tool_calls"):
-                assistant["tool_calls"] = message["tool_calls"]
-            self.history.append(assistant)
-
+            _content, calls = self.model_turn()
             if not calls:
                 self.history.append(
                     {
@@ -2439,43 +2647,7 @@ class ManagerAgent:
                     }
                 )
                 continue
-
-            attachments: list[Path] = []
-            for call in calls:
-                name, args = call["name"], call["arguments"]
-                self.reporter.event("manager", f"{self.task.id} → {name}({short(json.dumps(args), 110)})")
-                try:
-                    result, attach = self.dispatch(name, args)
-                except ToolError as exc:
-                    result, attach = f"ERROR: {exc}", []
-                except EndpointError:
-                    # Endpoint failures are infrastructure, not the model's fault:
-                    # never let the manager "explain" them away or burn task attempts.
-                    raise
-                except Exception as exc:  # noqa: BLE001
-                    self.reporter.debug(traceback.format_exc())
-                    result, attach = f"ERROR ({type(exc).__name__}): {exc}", []
-                attachments.extend(attach)
-                self.history.append(
-                    {"role": "tool", "tool_call_id": call["id"], "content": short(result, self.cfg.tool_result_max_chars)}
-                )
-            if attachments:
-                parts: list[dict[str, Any]] = [{"type": "text", "text": "Attached image(s):"}]
-                for path in attachments[:4]:
-                    try:
-                        parts.append(
-                            {
-                                "type": "image_url",
-                                "image_url": {
-                                    "url": attachment_data_url(
-                                        path, self.cfg.attach_max_dim, self.cfg.attach_jpeg_quality
-                                    )
-                                },
-                            }
-                        )
-                    except OSError:
-                        pass
-                self.history.append({"role": "user", "content": parts})
+            self.execute(calls)
             if self.verdict.verdict != "none":
                 return self.verdict
         return self.verdict
@@ -2520,6 +2692,8 @@ class ManagerAgent:
                 "log": self._log_state(),
                 "work": self._work_state(),
             }
+            if result.resumed_from:
+                payload["worker_resumed_from_round"] = result.resumed_from
             if result.error:
                 payload["worker_error"] = result.error
             return json.dumps(payload, indent=2), []
@@ -2598,7 +2772,7 @@ class GateResult:
         return "; ".join(self.reasons)
 
 
-def verify_task(cfg: Config, task: Task, before: dict[str, tuple[int, int]]) -> GateResult:
+def _log_problems(cfg: Config, task: Task) -> list[str]:
     reasons: list[str] = []
     log_path = cfg.logs_dir / task.log_path_name
     if not log_path.is_file():
@@ -2610,6 +2784,28 @@ def verify_task(cfg: Config, task: Task, before: dict[str, tuple[int, int]]) -> 
                 f"log {cfg.logs_dir.name}/{task.log_path_name} is too small "
                 f"({size} bytes < {cfg.min_log_bytes})"
             )
+    return reasons
+
+
+def _expects_problems(cfg: Config, task: Task) -> list[str]:
+    reasons: list[str] = []
+    for pattern in task.expects:
+        pattern_clean = pattern.lstrip("./")
+        matches = [p for p in cfg.root.glob(pattern_clean) if p.is_file()]
+        if not matches:
+            matches = [
+                p
+                for p in cfg.work_dir.rglob("*")
+                if p.is_file() and fnmatch.fnmatch(str(p.relative_to(cfg.work_dir)), pattern_clean.replace("work/", ""))
+            ]
+        if not matches:
+            reasons.append(f"expected deliverable not found: {pattern}")
+    return reasons
+
+
+def verify_task(cfg: Config, task: Task, before: dict[str, tuple[int, int]]) -> GateResult:
+    reasons = _log_problems(cfg, task)
+    log_path = cfg.logs_dir / task.log_path_name
 
     after = snapshot_dir(cfg.work_dir)
     changed = sorted(
@@ -2618,17 +2814,7 @@ def verify_task(cfg: Config, task: Task, before: dict[str, tuple[int, int]]) -> 
 
     if cfg.require_work_output and task.meta.get("work", "true") != "false":
         if task.expects:
-            for pattern in task.expects:
-                pattern_clean = pattern.lstrip("./")
-                matches = [p for p in cfg.root.glob(pattern_clean) if p.is_file()]
-                if not matches:
-                    matches = [
-                        p
-                        for p in cfg.work_dir.rglob("*")
-                        if p.is_file() and fnmatch.fnmatch(str(p.relative_to(cfg.work_dir)), pattern_clean.replace("work/", ""))
-                    ]
-                if not matches:
-                    reasons.append(f"expected deliverable not found: {pattern}")
+            reasons.extend(_expects_problems(cfg, task))
         elif not changed:
             reasons.append("no new or changed files in work/")
 
@@ -2642,15 +2828,111 @@ class TaskOutcome:
     attempts: int
     notes: str = ""
     changed: list[str] = field(default_factory=list)
+    resumed: bool = False  # verified in an earlier run, not re-executed
+
+
+STATE_FILE_NAME = ".agent_team_state.json"
+
+
+def task_fingerprint(task: Task) -> str:
+    try:
+        return hashlib.sha256(task.path.read_bytes()).hexdigest()[:16]
+    except OSError:
+        return ""
+
+
+class RunState:
+    """Per-task progress persisted in ``logs/.agent_team_state.json``.
+
+    Written atomically after every state change, so a crash, Ctrl-C, endpoint
+    outage or killed process leaves an accurate record of which tasks were
+    verified. ``run --resume`` uses it to continue after the last verified task.
+    """
+
+    def __init__(self, cfg: Config):
+        self.cfg = cfg
+        self.path = cfg.logs_dir / STATE_FILE_NAME
+        self.tasks: dict[str, dict[str, Any]] = {}
+        try:
+            data = json.loads(self.path.read_text(encoding="utf-8"))
+            if isinstance(data, dict) and isinstance(data.get("tasks"), dict):
+                self.tasks = {str(k): v for k, v in data["tasks"].items() if isinstance(v, dict)}
+        except (OSError, ValueError):
+            pass
+
+    def save(self) -> None:
+        payload = {"version": 1, "updated": now_stamp(), "tasks": self.tasks}
+        tmp = self.path.with_name(self.path.name + ".tmp")
+        try:
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            tmp.write_text(json.dumps(payload, indent=2, sort_keys=True), encoding="utf-8")
+            os.replace(tmp, self.path)
+        except OSError:
+            pass
+
+    def mark_running(self, task: Task) -> None:
+        entry = self.tasks.setdefault(task.id, {})
+        entry.update(status="running", started=now_stamp(), fingerprint=task_fingerprint(task))
+        self.save()
+
+    def record(self, task: Task, status: str, attempts: int = 0, notes: str = "",
+               changed: Sequence[str] = (), via: str = "run") -> None:
+        entry = self.tasks.setdefault(task.id, {})
+        entry.update(
+            status=status,
+            attempts=attempts,
+            notes=short(notes, 500),
+            changed=list(changed)[:50],
+            finished=now_stamp(),
+            fingerprint=task_fingerprint(task),
+            via=via,
+        )
+        self.save()
+
+    def status_of(self, task: Task) -> str:
+        return str(self.tasks.get(task.id, {}).get("status") or "")
+
+    def still_verified(self, task: Task) -> tuple[bool, str]:
+        """True when the task finished earlier and its evidence is still intact."""
+        entry = self.tasks.get(task.id)
+        if not entry:
+            return False, "never ran"
+        status = entry.get("status")
+        if status != "done":
+            return False, f"last status: {status}"
+        if entry.get("fingerprint") and entry.get("fingerprint") != task_fingerprint(task):
+            return False, f"{self.cfg.tasks_dir.name}/{task.path.name} changed since it was verified"
+        problems = _log_problems(self.cfg, task) + _expects_problems(self.cfg, task)
+        if problems:
+            return False, "; ".join(problems)
+        return True, ""
+
+    def clear(self) -> None:
+        self.tasks = {}
+        try:
+            self.path.unlink()
+        except OSError:
+            pass
 
 
 class Orchestrator:
-    def __init__(self, cfg: Config, reporter: Reporter, client_factory: "ClientFactory"):
+    def __init__(
+        self,
+        cfg: Config,
+        reporter: Reporter,
+        client_factory: "ClientFactory",
+        *,
+        resume: bool = False,
+    ):
         self.cfg = cfg
+        self.resume = resume
         self.reporter = reporter
         self.client_factory = client_factory
         self.sandbox = Sandbox(cfg.root, [cfg.work_dir, cfg.logs_dir])
         self.results: list[TaskOutcome] = []
+        self.state = RunState(cfg)
+        self._interrupted_before = False
+        self._resume_rounds = 0
 
     # -- setup -----------------------------------------------------------
     def load_prompts(self) -> tuple[str, str]:
@@ -2664,6 +2946,7 @@ class Orchestrator:
         tasks: list[Task],
         *,
         all_tasks: list[Task] | None = None,
+        prior: Sequence[TaskOutcome] = (),
     ) -> list[TaskOutcome]:
         manager_prompt, worker_prompt = self.load_prompts()
         all_tasks = all_tasks or tasks
@@ -2673,17 +2956,25 @@ class Orchestrator:
         )
         self.reporter.info(f"run log: {self.sandbox.rel(self.reporter.path)}")
 
-        completed: list[TaskOutcome] = []
+        completed: list[TaskOutcome] = list(prior)
+        self.results.extend(prior)
         aborted = False
         for index, task in enumerate(tasks, start=1):
             if aborted:
                 self.results.append(TaskOutcome(task, "skipped", 0, "workflow halted earlier"))
                 continue
             self.reporter.banner(f"Task {index}/{len(tasks)} — {task.id}: {task.title}")
+            previous = self.state.status_of(task)
+            self._interrupted_before = previous in {"running", "interrupted", "error", "failed"}
+            self.state.mark_running(task)
             try:
                 outcome = self.run_task(task, all_tasks, completed, manager_prompt, worker_prompt)
+            except KeyboardInterrupt:
+                self.state.record(task, "interrupted", notes="interrupted by user")
+                raise
             except EndpointError as exc:
                 # Infrastructure, not the task: stop cleanly and say what happened.
+                self.state.record(task, "error", notes=str(exc))
                 self.results.append(
                     TaskOutcome(task, "error", 0, short(str(exc), 300))
                 )
@@ -2693,6 +2984,7 @@ class Orchestrator:
                     )
                 self._print_summary()
                 raise
+            self.state.record(task, outcome.status, outcome.attempts, outcome.notes, outcome.changed)
             self.results.append(outcome)
             completed.append(outcome)
 
@@ -2728,6 +3020,24 @@ class Orchestrator:
         worker_client = self.client_factory("worker", task)
         images = self.client_factory.images()
 
+        # A cut-off worker conversation is continued only on `run --resume`;
+        # a plain `run` always starts the task fresh.
+        pending: dict[str, Any] = {}
+        self._resume_rounds = 0
+        if self.cfg.worker_checkpoints and self.resume:
+            checkpoint, why = load_worker_checkpoint(self.cfg, task)
+            if checkpoint:
+                pending["checkpoint"] = checkpoint
+                self._resume_rounds = int(checkpoint.get("rounds") or 0)
+                self.reporter.info(
+                    f"{task.id}: resuming the worker conversation after round "
+                    f"{self._resume_rounds} (checkpoint {checkpoint.get('saved', '')})"
+                )
+            elif why != "no checkpoint":
+                self.reporter.warn(f"{task.id}: worker checkpoint not used — {why}; starting fresh")
+        if not pending:
+            discard_worker_checkpoint(self.cfg, task)
+
         def worker_runner(instructions: str) -> WorkerResult:
             agent = WorkerAgent(
                 self.cfg,
@@ -2738,7 +3048,10 @@ class Orchestrator:
                 self.reporter,
                 worker_prompt,
             )
-            return agent.run(instructions)
+            if self.cfg.worker_checkpoints:
+                agent.checkpoint_path = worker_checkpoint_path(self.cfg, task)
+            # Only the first delegation continues the old conversation; retries are fresh.
+            return agent.run(instructions, checkpoint=pending.pop("checkpoint", None))
 
         manager = ManagerAgent(
             self.cfg,
@@ -2794,15 +3107,32 @@ class Orchestrator:
             f"  {i + 1:02d}. {t.id} — {t.title}" for i, t in enumerate(all_tasks)
         )
         done = "\n".join(
-            f"  - {o.task.id}: {o.status} ({o.attempts} attempt(s))" for o in completed
+            f"  - {o.task.id}: {o.status} ({'verified in an earlier run' if o.resumed else f'{o.attempts} attempt(s)'})"
+            for o in completed
         ) or "  (none yet)"
         remaining = ", ".join(ids[pos:]) or "(none)"
+        resumed_note = ""
+        if self._resume_rounds:
+            resumed_note = (
+                f"NOTE: an earlier run of this task was cut off after the worker had completed "
+                f"{self._resume_rounds} round(s). Your first send_task_to_worker continues that "
+                "worker conversation where it stopped (its earlier context is restored). Verify "
+                "the final result as usual; partial files from before the cut-off may exist.\n\n"
+            )
+        elif getattr(self, "_interrupted_before", False):
+            resumed_note = (
+                "NOTE: an earlier run of this task was cut off or failed before it was "
+                "verified. work/ and the task log may contain partial output from that "
+                "attempt; tell the worker to inspect and finish or replace it rather than "
+                "assume it is complete.\n\n"
+            )
         return (
             "WORKFLOW STATE\n"
             f"Position: task {pos} of {len(all_tasks)}\n"
             f"Task queue:\n{queue}\n"
             f"Completed so far:\n{done}\n"
             f"Remaining after this: {remaining}\n\n"
+            f"{resumed_note}"
             f"YOUR JOB NOW: dispatch task {task.id} to the worker, wait for its "
             "FINALISED reply, verify the task log and work/ output, then call "
             "finish_task with a verdict.\n\n"
@@ -2823,6 +3153,12 @@ class Orchestrator:
         }
         for outcome in self.results:
             icon = icons.get(outcome.status, "?")
+            if outcome.resumed:
+                self.reporter.raw(
+                    f"  {icon} {outcome.task.id.ljust(6)} {outcome.status.ljust(8)} "
+                    + dim("kept from an earlier run")
+                )
+                continue
             self.reporter.raw(
                 f"  {icon} {outcome.task.id.ljust(6)} {outcome.status.ljust(8)} "
                 f"{outcome.attempts} attempt(s)  {short(outcome.notes, 100)}"
@@ -2844,6 +3180,450 @@ def _read_prompt(path: Path, role: str) -> str:
             red(f"missing {role} prompt: {path}\nCreate {path.name} (see the shipped example).")
         )
     return path.read_text(encoding="utf-8", errors="replace").strip()
+
+
+# ---------------------------------------------------------------------------
+# Interactive chat
+# ---------------------------------------------------------------------------
+
+
+CHAT_ROLES = ("manager", "worker")
+
+CHAT_HELP = """\
+commands:
+  /help            show this help
+  /status          list work/ files and the session log state
+  /reset           forget the conversation (files on disk are kept)
+  /exit, /quit     leave the chat (Ctrl-D also works)
+End a line with a backslash (\\) to continue typing on the next line.
+Ctrl-C while the agent is working stops that turn; completed tool rounds are kept,
+so 'continue' picks up where it stopped."""
+
+
+class ChatSession:
+    """Interactive conversation with the manager or the worker.
+
+    Every tool call runs through the very same ``WorkerAgent`` / ``ManagerAgent``
+    code as ``run``: the same sandbox, the same dispatch, the same
+    ``[role] <id> → tool({...})`` event lines, and the results are fed back to
+    the model. Builds that end in ``finish_task`` go through ``verify_task``,
+    exactly like queued tasks.
+    """
+
+    def __init__(
+        self,
+        cfg: Config,
+        reporter: Reporter,
+        client_factory: "ClientFactory",
+        role: str,
+        *,
+        task: Task | None = None,
+        session_id: str | None = None,
+    ):
+        if role not in CHAT_ROLES:
+            raise ValueError(f"chat role must be one of {CHAT_ROLES}, got {role!r}")
+        self.cfg = cfg
+        self.reporter = reporter
+        self.client_factory = client_factory
+        self.role = role
+        self.sandbox = Sandbox(cfg.root, [cfg.work_dir, cfg.logs_dir])
+        self.bound = task is not None
+        self.requests: list[str] = []
+        if task is None:
+            sid = re.sub(r"[^a-z0-9_-]+", "-", (session_id or f"chat-{run_stamp()}").lower()).strip("-")
+            task = Task(
+                id=sid or f"chat-{run_stamp()}",
+                path=cfg.logs_dir / f"{sid}.chat.md",
+                title="interactive chat session",
+                body="",
+                meta={"chat": "true"},
+            )
+        self.task = task
+        self.transcript = cfg.logs_dir / f"{task.id}.chat.md"
+        self._refresh_brief()
+
+        self.manager_prompt = _read_prompt(cfg.manager_prompt, "manager") if role == "manager" else ""
+        self.worker_prompt = _read_prompt(cfg.worker_prompt, "worker")
+        self.images = client_factory.images()
+        self.worker_client = client_factory("worker", task)
+        self.manager_client = client_factory("manager", task) if role == "manager" else None
+        self.builds_ok = 0
+        self.builds_failed = 0
+        self.endpoint_errors = 0
+        self._pending_note = ""
+        self.reset()
+
+    # -- session state ---------------------------------------------------
+    def _refresh_brief(self) -> None:
+        """Free-form sessions: the user's requests *are* the task text."""
+        if self.bound:
+            return
+        numbered = "\n".join(f"{i}. {r}" for i, r in enumerate(self.requests, 1)) or "(none yet)"
+        self.task.body = (
+            f"# Interactive chat session {self.task.id}\n\n"
+            "There is no task file: the user is directing this work live in a chat.\n"
+            "The most recent request is the one to act on; earlier ones are context.\n\n"
+            f"## Requests from the user so far\n{numbered}\n"
+        )
+
+    def _chat_addendum(self) -> str:
+        log = self.sandbox.rel(self.cfg.logs_dir / self.task.log_path_name)
+        common = (
+            "\n\n## Interactive chat mode\n"
+            "- You are talking live with a human operator in a terminal chat.\n"
+            "- When the operator asks for work, do it with your tools exactly as you "
+            "would for a queued task; every tool call is executed for real.\n"
+            "- When the operator only asks a question or wants to discuss, answer in "
+            "plain prose without tools; that ends your turn and they can reply.\n"
+            f"- The session log is {log}. If it already exists from an earlier build in "
+            "this session, extend it with append_log instead of overwriting it.\n"
+            f"- The chat transcript is mirrored to {self.sandbox.rel(self.transcript)}.\n"
+        )
+        if self.role == "worker":
+            common += (
+                "- When a build is complete: write/extend the log, then call finish_task. "
+                "Deterministic verification (log + work/ output) runs after finish_task and "
+                "its result is reported to you.\n"
+            )
+        else:
+            common += (
+                "- You still never produce deliverables yourself: delegate builds with "
+                "send_task_to_worker (put the operator's request and any specifics in "
+                "`instructions`), verify the evidence, then call finish_task with a verdict. "
+                "The deterministic gate runs after a pass, exactly as in a queued run.\n"
+            )
+        if self.bound:
+            common += (
+                f"- This session is bound to task {self.task.id} "
+                f"({self.sandbox.rel(self.task.path)}):\n"
+                "----- TASK BEGIN -----\n"
+                f"{self.task.prompt_block()}\n"
+                "----- TASK END -----\n"
+            )
+        else:
+            common += (
+                f"- Session id: {self.task.id}. There is no task file; the operator's "
+                "messages are the brief.\n"
+            )
+        return common
+
+    def _new_worker(self) -> WorkerAgent:
+        return WorkerAgent(
+            self.cfg,
+            self.worker_client,
+            self.images,
+            self.sandbox,
+            self.task,
+            self.reporter,
+            self.worker_prompt,
+        )
+
+    def _delegate(self, instructions: str) -> WorkerResult:
+        """Manager → worker hand-off: a full batch-mode worker run, as in ``run``."""
+        return self._new_worker().run(instructions)
+
+    def reset(self) -> None:
+        self.before = snapshot_dir(self.cfg.work_dir)
+        self._pending_note = ""
+        if self.role == "worker":
+            self.agent: WorkerAgent | ManagerAgent = self._new_worker()
+            self.agent.begin()
+            self.agent.history = [
+                {"role": "system", "content": self.agent.build_system_prompt() + self._chat_addendum()}
+            ]
+        else:
+            assert self.manager_client is not None
+            self.agent = ManagerAgent(
+                self.cfg,
+                self.manager_client,
+                self.sandbox,
+                self.task,
+                self.reporter,
+                self.manager_prompt,
+                self._delegate,
+            )
+            self.agent.history = [
+                {"role": "system", "content": self.agent.build_system_prompt() + self._chat_addendum()}
+            ]
+
+    # -- transcript --------------------------------------------------------
+    def _transcribe(self, who: str, text: str) -> None:
+        try:
+            new = not self.transcript.exists()
+            with self.transcript.open("a", encoding="utf-8") as fh:
+                if new:
+                    fh.write(f"# Chat transcript — {self.task.id} ({self.role})\n\n")
+                fh.write(f"## {who} · {now_stamp()}\n\n{text.strip()}\n\n")
+        except OSError:
+            pass
+
+    def _say(self, text: str) -> None:
+        """Print the agent's conversational reply."""
+        text = text.strip()
+        if not text:
+            return
+        self.reporter.event(self.role, f"{self.task.id} ⇢ reply")
+        for line in text.splitlines() or [""]:
+            self.reporter.raw(f"  {line}")
+        self._transcribe(self.role, text)
+
+    def _narrate(self, content: str) -> None:
+        """Prose that accompanied tool calls: shown, but kept on one line."""
+        if content.strip():
+            self.reporter.event(self.role, dim(f"{self.task.id} · {short(content, 160)}"))
+
+    # -- one user turn -----------------------------------------------------
+    def send(self, message: str) -> str:
+        """Process one operator message to completion. Returns the final reply text."""
+        message = message.strip()
+        if not message:
+            return ""
+        self.requests.append(message)
+        self._refresh_brief()
+        self._transcribe("you", message)
+        content = message
+        if self._pending_note:
+            content = f"{self._pending_note}\n\n{message}"
+            self._pending_note = ""
+        mark = len(self.agent.history)
+        self.agent.history.append({"role": "user", "content": content})
+        try:
+            if self.role == "worker":
+                return self._worker_turn()
+            return self._manager_turn()
+        except KeyboardInterrupt:
+            kept = self._keep_completed_rounds(mark, "interrupted by the operator (Ctrl-C)")
+            self.reporter.warn(
+                "turn cancelled — " + (
+                    f"kept {kept} completed tool round(s) in the conversation; "
+                    "say 'continue' to pick up where it stopped" if kept
+                    else "nothing had completed, the message was dropped"
+                ) + " (files already written stay on disk)"
+            )
+            return ""
+        except EndpointError as exc:
+            self.endpoint_errors += 1
+            kept = self._keep_completed_rounds(mark, "cut off by an endpoint error")
+            self.reporter.error(f"endpoint failure — the session is still open:\n{exc}")
+            if kept:
+                self.reporter.info(
+                    f"kept {kept} completed tool round(s); say 'continue' to pick up where it stopped"
+                )
+            return ""
+
+    def _keep_completed_rounds(self, mark: int, why: str) -> int:
+        """After a cut-off turn, keep every fully completed round and drop the rest.
+
+        A round is complete when the assistant message and the result of every tool
+        call it made are all in the history (plus any image attachment message).
+        Long builds keep their context; the conversation stays API-valid because an
+        assistant ``tool_calls`` message is never left without its tool results.
+        Returns the number of completed rounds kept.
+        """
+        history = self.agent.history
+        safe = mark  # keep history[:safe]
+        rounds = 0
+        i = mark + 1  # history[mark] is the operator's message
+        while i < len(history):
+            msg = history[i]
+            if msg.get("role") != "assistant":
+                break
+            ids = [c.get("id") for c in (msg.get("tool_calls") or []) if isinstance(c, dict)]
+            j = i + 1
+            if not ids:
+                safe, rounds, i = j, rounds + 1, j
+                continue
+            seen = set()
+            while j < len(history) and history[j].get("role") == "tool":
+                seen.add(history[j].get("tool_call_id"))
+                j += 1
+            if not set(ids) <= seen:
+                break
+            if j < len(history) and history[j].get("role") == "user" and isinstance(history[j].get("content"), list):
+                j += 1  # attached images belong to this round
+            safe, rounds, i = j, rounds + 1, j
+        del history[safe:]
+        if rounds:
+            self._pending_note = (
+                f"[your previous turn was {why} after {rounds} completed tool round(s); "
+                "anything after that did not happen. Files written so far are on disk — "
+                "check them before relying on them.]"
+            )
+        return rounds
+
+    def _worker_turn(self) -> str:
+        agent = self.agent
+        assert isinstance(agent, WorkerAgent)
+        for _ in range(self.cfg.max_rounds_worker):
+            content, calls = agent.model_turn()
+            if not calls:
+                self._say(content)
+                return content
+            self._narrate(content)
+            if agent.execute(calls):
+                return self._worker_finished(agent)
+        self.reporter.warn(
+            f"{self.task.id}: worker used {self.cfg.max_rounds_worker} rounds without "
+            "replying or finishing — send another message to let it continue"
+        )
+        return ""
+
+    def _worker_finished(self, agent: WorkerAgent) -> str:
+        summary = agent._summary or "worker finished"
+        agent.finalised = False  # the session continues after a build
+        gate = verify_task(self.cfg, self.task, self.before)
+        if gate.ok:
+            self.builds_ok += 1
+            self.reporter.ok(f"{self.task.id} verified — log and work/ output confirmed")
+            self._record_verified(summary, gate.changed)
+            self._pending_note = "[verification gate after your last finish_task: PASSED]"
+            self.before = snapshot_dir(self.cfg.work_dir)
+        else:
+            self.builds_failed += 1
+            reasons = "\n- " + "\n- ".join(gate.reasons)
+            self.reporter.warn(f"{self.task.id} build not verified:{reasons}")
+            self._pending_note = (
+                "[verification gate after your last finish_task: FAILED]" + reasons
+                + "\nFix these before claiming the build is done."
+            )
+        for rel in gate.changed[:8]:
+            self.reporter.raw(dim(f"      work/{rel}"))
+        self._say(f"finish_task ({agent._status}): {summary}")
+        return summary
+
+    def _manager_turn(self) -> str:
+        agent = self.agent
+        assert isinstance(agent, ManagerAgent)
+        attempts = 1
+        rounds = 0
+        while True:
+            agent.verdict = ManagerVerdict("none")
+            content, calls = agent.model_turn()
+            rounds += 1
+            if not calls:
+                self._say(content)
+                return content
+            self._narrate(content)
+            agent.execute(calls)
+            verdict = agent.verdict
+            if verdict.verdict == "none":
+                if rounds >= self.cfg.max_rounds_manager:
+                    self.reporter.warn(
+                        f"{self.task.id}: manager used {rounds} rounds without replying or "
+                        "deciding — send another message to let it continue"
+                    )
+                    return ""
+                continue
+
+            gate = verify_task(self.cfg, self.task, self.before)
+            if verdict.verdict == "pass" and gate.ok:
+                self.builds_ok += 1
+                self.reporter.ok(f"{self.task.id} verified — log and work/ output confirmed")
+                self._record_verified(verdict.notes, gate.changed)
+                for rel in gate.changed[:8]:
+                    self.reporter.raw(dim(f"      work/{rel}"))
+                self.before = snapshot_dir(self.cfg.work_dir)
+                reply = f"verdict pass: {verdict.notes or 'build verified'}"
+                self._say(reply)
+                return reply
+            if verdict.verdict in {"skip", "halt"}:
+                self.reporter.warn(f"manager returned {verdict.verdict} for {self.task.id}: {short(verdict.notes)}")
+                reply = f"verdict {verdict.verdict}: {verdict.notes}"
+                self._say(reply)
+                return reply
+
+            problems: list[str] = []
+            if not gate.ok:
+                problems.extend(gate.reasons)
+            if verdict.notes and verdict.verdict == "retry":
+                problems.append(f"manager notes: {verdict.notes}")
+            reason_text = "\n- " + "\n- ".join(problems or ["verification failed"])
+            self.reporter.warn(f"{self.task.id} attempt {attempts} not verified:{reason_text}")
+            if attempts >= self.cfg.max_task_attempts:
+                self.builds_failed += 1
+                self.reporter.error(f"{self.task.id} exhausted {attempts} attempt(s)")
+                reply = f"build not verified after {attempts} attempt(s):{reason_text}"
+                self._say(reply)
+                return reply
+            attempts += 1
+            rounds = 0
+            self.reporter.info(f"attempt {attempts}/{self.cfg.max_task_attempts} for {self.task.id}")
+            agent.feedback(reason_text)
+
+    def _record_verified(self, notes: str, changed: Sequence[str]) -> None:
+        """A verified build of a queued task counts for ``run --resume``."""
+        if self.bound:
+            RunState(self.cfg).record(self.task, "done", 1, notes, changed, via=f"chat-{self.role}")
+
+    # -- commands ------------------------------------------------------------
+    def status_text(self) -> str:
+        log = self.cfg.logs_dir / self.task.log_path_name
+        log_state = (
+            f"{self.sandbox.rel(log)} ({human_bytes(log.stat().st_size)})" if log.is_file()
+            else f"{self.sandbox.rel(log)} (not written yet)"
+        )
+        files = sorted(p for p in self.cfg.work_dir.rglob("*") if p.is_file())
+        listing = "\n".join(
+            f"    {self.sandbox.rel(p)} ({human_bytes(p.stat().st_size)})" for p in files[:60]
+        ) or "    (empty)"
+        return (
+            f"  session {self.task.id} · role {self.role} · "
+            f"builds verified {self.builds_ok} · not verified {self.builds_failed}\n"
+            f"  log: {log_state}\n  work/:\n{listing}"
+        )
+
+    def banner(self) -> None:
+        model = self.cfg.manager.model if self.role == "manager" else self.cfg.worker.model
+        self.reporter.banner(f"Agent-Team chat — {self.role} · session {self.task.id} · model={model}")
+        if self.role == "manager":
+            self.reporter.info(f"manager delegates builds to the worker (model={self.cfg.worker.model})")
+        if self.bound:
+            self.reporter.info(f"bound to task {self.task.id}: {self.task.title}")
+        self.reporter.info(f"session log: {self.sandbox.rel(self.cfg.logs_dir / self.task.log_path_name)} · "
+                           f"transcript: {self.sandbox.rel(self.transcript)}")
+        self.reporter.info("type /help for commands, /exit to leave")
+
+    def handle_command(self, line: str) -> bool:
+        """Run a slash command. Returns False when the session should end."""
+        cmd = line.strip().split()[0].lower()
+        if cmd in {"/exit", "/quit", "/q", "/bye"}:
+            return False
+        if cmd in {"/help", "/?"}:
+            self.reporter.raw(CHAT_HELP)
+        elif cmd == "/status":
+            self.reporter.raw(self.status_text())
+        elif cmd == "/reset":
+            self.reset()
+            self.reporter.info("conversation reset — the agent starts fresh (files on disk kept)")
+        else:
+            self.reporter.warn(f"unknown command {cmd} — try /help")
+        return True
+
+    def loop(self, read: Callable[[str], str] = input) -> None:
+        """Read-eval loop until /exit or EOF."""
+        prompt = bold(cyan("you › ")) if sys.stdin.isatty() else ""
+        while True:
+            try:
+                line = read(prompt)
+                while line.endswith("\\"):
+                    line = line[:-1] + "\n" + read("  … " if prompt else "")
+            except EOFError:
+                self.reporter.raw("")
+                break
+            except KeyboardInterrupt:
+                self.reporter.raw("")
+                break
+            if not line.strip():
+                continue
+            if line.strip().startswith("/"):
+                if not self.handle_command(line):
+                    break
+                continue
+            self.send(line)
+        self.reporter.info(
+            f"chat ended · {self.builds_ok} build(s) verified, {self.builds_failed} not verified · "
+            f"transcript → {self.sandbox.rel(self.transcript)}"
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -2958,13 +3738,15 @@ class SimulatedLLM:
 # ---------------------------------------------------------------------------
 
 
-def preflight_endpoints(cfg: Config, reporter: Reporter) -> bool:
+def preflight_endpoints(
+    cfg: Config, reporter: Reporter, roles: Sequence[str] = ("manager", "worker")
+) -> bool:
     """Cheap reachability check so a broken endpoint fails before any task runs."""
     if cfg.simulate or not cfg.preflight:
         return True
     healthy = True
     for label, agent in (("manager", cfg.manager), ("worker", cfg.worker)):
-        if not agent.base_url:
+        if label not in roles or not agent.base_url:
             continue
         url = agent.base_url.rstrip("/") + "/models"
         try:
@@ -3028,6 +3810,30 @@ def cmd_run(cfg: Config, reporter: Reporter, args: argparse.Namespace) -> int:
             reporter.error(f"--start task '{start}' not found")
             return 2
         tasks = tasks[ids.index(start):]
+    prior: list[TaskOutcome] = []
+    if getattr(args, "resume", False):
+        state = RunState(cfg)
+        pending: list[Task] = []
+        for task in tasks:
+            ok, why = state.still_verified(task)
+            if ok:
+                entry = state.tasks.get(task.id, {})
+                prior.append(TaskOutcome(task, "done", int(entry.get("attempts") or 0),
+                                         str(entry.get("notes") or ""), [], resumed=True))
+            else:
+                if state.status_of(task) == "done":
+                    reporter.warn(f"resume: re-running {task.id} — {why}")
+                pending.append(task)
+        if prior:
+            reporter.info(
+                "resume: keeping " + ", ".join(o.task.id for o in prior)
+                + " (verified earlier; log and deliverables still present)"
+            )
+        if not pending:
+            reporter.ok(f"resume: all {len(tasks)} selected task(s) are already verified — nothing to do")
+            return 0
+        reporter.info(f"resume: continuing at {pending[0].id}")
+        tasks = pending
     if args.max_tasks:
         tasks = tasks[: args.max_tasks]
 
@@ -3055,17 +3861,21 @@ def cmd_run(cfg: Config, reporter: Reporter, args: argparse.Namespace) -> int:
         )
         return 3
 
-    orchestrator = Orchestrator(cfg, reporter, ClientFactory(cfg, reporter))
+    orchestrator = Orchestrator(cfg, reporter, ClientFactory(cfg, reporter),
+                                resume=bool(getattr(args, "resume", False)))
+    hint = "resume with: python agent_team.py run --resume  (verified tasks are skipped)"
     try:
-        outcomes = orchestrator.run(tasks, all_tasks=discover_tasks(cfg))
+        outcomes = orchestrator.run(tasks, all_tasks=discover_tasks(cfg), prior=prior)
     except KeyboardInterrupt:
         reporter.warn("interrupted by user")
+        reporter.info(hint)
         return 130
     except EndpointError as exc:
         reporter.error(
             "endpoint failure — the workflow stopped. Completed tasks are kept, the "
             f"rest were not attempted.\n{exc}"
         )
+        reporter.info(hint)
         return 3
 
     failed = [o for o in outcomes if o.status == "failed"]
@@ -3073,13 +3883,102 @@ def cmd_run(cfg: Config, reporter: Reporter, args: argparse.Namespace) -> int:
         reporter.error(
             "unfinished tasks: " + ", ".join(f"{o.task.id} ({o.notes[:80]})" for o in failed)
         )
+        reporter.info(hint)
         return 1
     return 0
 
 
-def _validate_endpoints(cfg: Config) -> list[str]:
+def _ask_chat_role(read: Callable[[str], str] = input) -> str:
+    """Interactive role picker used when --chat is given without a role."""
+    while True:
+        try:
+            answer = read(bold("Chat with the (m)anager or the (w)orker? [manager] ")).strip().lower()
+        except EOFError:
+            return "manager"
+        if answer in {"", "m", "manager"}:
+            return "manager"
+        if answer in {"w", "worker"}:
+            return "worker"
+        print("please answer 'manager' or 'worker'")
+
+
+def cmd_chat(cfg: Config, reporter: Reporter, args: argparse.Namespace) -> int:
+    """Interactive (or scripted with -m) chat with the manager or the worker."""
+    cfg.simulate = cfg.simulate or bool(getattr(args, "chat_simulate", False))
+    if getattr(args, "chat_no_preflight", False):
+        cfg.preflight = False
+    if getattr(args, "chat_attempts", None):
+        cfg.max_task_attempts = max(1, args.chat_attempts)
+
+    role = (getattr(args, "chat", None) or "").strip().lower()
+    if role in {"m", "w"}:
+        role = {"m": "manager", "w": "worker"}[role]
+    if not role:
+        role = _ask_chat_role() if sys.stdin.isatty() and not args.chat_message else "manager"
+    if role not in CHAT_ROLES:
+        reporter.error(f"--chat role must be 'manager' or 'worker' (got '{role}')")
+        return 2
+    if cfg.simulate:
+        reporter.warn("SIMULATION MODE — no network calls, mock agent output only")
+
+    cfg.ensure_dirs()
+    task: Task | None = None
+    if args.chat_task:
+        wanted = args.chat_task.strip().lower()
+        matches = [t for t in discover_tasks(cfg) if t.id == wanted]
+        if not matches:
+            reporter.error(f"unknown task id: {wanted}")
+            return 2
+        task = matches[0]
+
+    roles = ("manager", "worker") if role == "manager" else ("worker",)
+    if not cfg.simulate:
+        problems = _validate_endpoints(cfg, roles)
+        if problems:
+            for problem in problems:
+                reporter.error(problem)
+            reporter.info("fix .env, or add --simulate to try chat offline")
+            return 2
+        needed = [cfg.worker_prompt] + ([cfg.manager_prompt] if role == "manager" else [])
+        missing = [p.name for p in needed if not p.is_file()]
+        if missing:
+            reporter.error(f"missing prompt file(s): {', '.join(missing)}")
+            return 2
+    if not preflight_endpoints(cfg, reporter, roles):
+        reporter.error("endpoint preflight failed — fix .env or the endpoint "
+                       "(PREFLIGHT_CHECK=false or --no-preflight skips this check)")
+        return 3
+
+    session = ChatSession(
+        cfg, reporter, ClientFactory(cfg, reporter), role,
+        task=task, session_id=args.chat_session,
+    )
+    session.banner()
+    if args.chat_message:
+        for message in args.chat_message:
+            session.reporter.raw(bold(cyan("you › ")) + message)
+            session.send(message)
+        session.reporter.info(
+            f"chat ended · {session.builds_ok} build(s) verified, "
+            f"{session.builds_failed} not verified"
+        )
+        if session.endpoint_errors:
+            return 3
+        return 1 if session.builds_failed else 0
+    if sys.stdin.isatty():
+        try:  # arrow-key editing and history for input(); stdlib, optional on Windows
+            import readline  # noqa: F401
+        except ImportError:
+            pass
+    session.loop()
+    return 0
+
+
+def _validate_endpoints(cfg: Config, roles: Sequence[str] = ("manager", "worker")) -> list[str]:
     problems: list[str] = []
     for label, agent in (("MANAGER", cfg.manager), ("WORKER", cfg.worker)):
+        if label.lower() not in roles:
+            continue
         if not agent.base_url:
             problems.append(f"{label}_BASE_URL is not set")
         elif not re.match(r"^https?://", agent.base_url):
@@ -3202,10 +4101,22 @@ def cmd_status(cfg: Config, reporter: Reporter, args: argparse.Namespace) -> int
         reporter.warn(f"no tasks in {cfg.tasks_dir}")
         return 1
     reporter.banner("Agent-Team status")
+    state = RunState(cfg)
+    next_up = ""
     for task in tasks:
         log = cfg.logs_dir / task.log_path_name
         log_state = f"{human_bytes(log.stat().st_size):>8}" if log.is_file() else dim("   no log")
-        reporter.raw(f"  {task.id.ljust(6)} {bold(short(task.title, 50))}")
+        ok, why = state.still_verified(task)
+        entry = state.tasks.get(task.id, {})
+        if ok:
+            badge = green("✓ verified") + dim(f" {entry.get('finished', '')}")
+        elif entry:
+            badge = yellow(str(entry.get("status"))) + dim(f" — {short(why, 60)}")
+        else:
+            badge = dim("not run")
+        if not ok and not next_up:
+            next_up = task.id
+        reporter.raw(f"  {task.id.ljust(6)} {bold(short(task.title, 50))}  {badge}")
         reporter.raw(f"         log: {log_state}   expects: {', '.join(task.expects) or '(any work output)'}")
     work_files = sorted(p for p in cfg.work_dir.rglob("*") if p.is_file()) if cfg.work_dir.is_dir() else []
     reporter.raw("")
@@ -3214,6 +4125,11 @@ def cmd_status(cfg: Config, reporter: Reporter, args: argparse.Namespace) -> int
         reporter.raw(dim(f"    {path.relative_to(cfg.root)} ({human_bytes(path.stat().st_size)})"))
     if len(work_files) > 25:
         reporter.raw(dim(f"    … and {len(work_files) - 25} more"))
+    reporter.raw("")
+    if next_up:
+        reporter.raw(f"  next unfinished task: {bold(next_up)}  →  python agent_team.py run --resume")
+    else:
+        reporter.raw(green("  every task is verified"))
     return 0
 
 
@@ -3353,6 +4269,10 @@ def build_parser() -> argparse.ArgumentParser:
             "  python agent_team.py run\n"
             "  python agent_team.py run --tasks p01,p02\n"
             "  python agent_team.py run --simulate\n"
+            "  python agent_team.py run --resume         # continue after a crash or failure\n"
+            "  python agent_team.py --chat               # pick manager or worker\n"
+            "  python agent_team.py --chat worker --task p01\n"
+            "  python agent_team.py --chat manager -m 'Build a CLI that…'\n"
             "  python agent_team.py new-task --title 'Upscale hero image'\n"
             "  python agent_team.py selftest\n"
         ),
@@ -3361,8 +4281,14 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--verbose", action="store_true", help="verbose event logging")
     parser.add_argument("--quiet", action="store_true", help="suppress console chatter")
     parser.add_argument("--version", action="version", version=f"agent-team {__version__}")
+    chat_group = parser.add_argument_group("interactive chat")
+    chat_group.add_argument(
+        "--chat", nargs="?", const="", default=None, metavar="ROLE",
+        help="chat with the 'manager' or 'worker' (asks when ROLE is omitted)",
+    )
+    _add_chat_options(chat_group)
 
-    sub = parser.add_subparsers(dest="command", required=True)
+    sub = parser.add_subparsers(dest="command")
 
     run = sub.add_parser("run", help="execute the task queue")
     run.add_argument("--tasks", help="comma separated task ids (default: all)")
@@ -3372,6 +4298,9 @@ def build_parser() -> argparse.ArgumentParser:
                      help="offline simulation, no network calls")
     run.add_argument("--attempts", type=int, help="override MAX_TASK_ATTEMPTS")
     run.add_argument("--no-preflight", action="store_true", help="skip the endpoint reachability check")
+    run.add_argument("--resume", action="store_true",
+                     help="skip tasks already verified in an earlier run (log + deliverables intact) "
+                          "and continue with the first unfinished one")
     run.set_defaults(func=cmd_run)
 
     doctor = sub.add_parser("doctor", help="validate configuration and endpoints")
@@ -3392,12 +4321,41 @@ def build_parser() -> argparse.ArgumentParser:
     selftest = sub.add_parser("selftest", help="offline end-to-end test of the pipeline")
     selftest.set_defaults(func=cmd_selftest)
 
+    chat = sub.add_parser("chat", help="interactive chat with the manager or worker (same as --chat)")
+    chat.add_argument("chat", nargs="?", default="", metavar="ROLE", help="manager or worker")
+    _add_chat_options(chat, suppress=True)
+    chat.set_defaults(func=cmd_chat)
+
     return parser
+
+
+def _add_chat_options(group: Any, *, suppress: bool = False) -> None:
+    """Chat flags; shared by top-level ``--chat`` and the ``chat`` subcommand."""
+    def default(value: Any) -> Any:
+        return argparse.SUPPRESS if suppress else value
+
+    group.add_argument("--task", dest="chat_task", metavar="ID", default=default(None),
+                       help="chat: bind the session to a task id (its log, expects: and brief)")
+    group.add_argument("--session", dest="chat_session", metavar="NAME", default=default(None),
+                       help="chat: session id for free-form chats (default chat-<timestamp>)")
+    group.add_argument("-m", "--message", dest="chat_message", metavar="TEXT", action="append",
+                       default=default(None),
+                       help="chat: send this message non-interactively (repeatable), then exit")
+    group.add_argument("--simulate", dest="chat_simulate", action="store_true", default=default(False),
+                       help="chat: offline simulation, no network calls")
+    group.add_argument("--no-preflight", dest="chat_no_preflight", action="store_true",
+                       default=default(False), help="chat: skip the endpoint reachability check")
+    group.add_argument("--attempts", dest="chat_attempts", metavar="N", type=int, default=default(None),
+                       help="chat: override MAX_TASK_ATTEMPTS for manager builds")
 
 
 def main(argv: Sequence[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
+    if getattr(args, "func", None) is None:
+        if getattr(args, "chat", None) is None:
+            parser.error("choose a command (run, doctor, status, new-task, init, selftest) or --chat")
+        args.func = cmd_chat
 
     root = Path(args.root).expanduser() if args.root else Path(__file__).resolve().parent
     cfg = Config.load(root)
