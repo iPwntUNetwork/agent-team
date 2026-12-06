@@ -7,12 +7,14 @@ Run with:
 
 from __future__ import annotations
 
+import argparse
 import base64
 import json
 import os
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -43,6 +45,56 @@ class TempProject(unittest.TestCase):
         self._tmp.cleanup()
 
 
+class TestDoctor(TempProject):
+    def test_accept_timeout_and_log_floor_are_configurable(self) -> None:
+        with patch.dict(os.environ, {"ACCEPT_TIMEOUT": "12.5", "MIN_LOG_BYTES": "700"}):
+            cfg = at.Config.load(self.root)
+        self.assertEqual(cfg.accept_timeout, 12.5)
+        self.assertEqual(cfg.min_log_bytes, 700)
+
+    def test_missing_go_is_a_clear_doctor_failure_and_config_is_reported(self) -> None:
+        reporter = at.Reporter(self.cfg.logs_dir, quiet=True)
+        with patch.object(at.shutil, "which", return_value=None):
+            code = at.cmd_doctor(self.cfg, reporter, argparse.Namespace(ping=False))
+
+        output = "\n".join(reporter.lines)
+        self.assertNotEqual(code, 0)
+        self.assertIn("go is not installed or not found on PATH", output)
+        self.assertIn("400", output)
+        self.assertIn("300s", output)
+
+    def test_doctor_checks_go_version_and_ollama_model_names(self) -> None:
+        self.cfg.manager.model = "manager-model"
+        self.cfg.worker.model = "worker-model"
+        reporter = at.Reporter(self.cfg.logs_dir, quiet=True)
+
+        def which(command: str) -> str:
+            return command
+
+        def run(command, **kwargs):
+            if command[0] == "go":
+                return at.subprocess.CompletedProcess(
+                    command, 0, stdout="go version go1.21.13 linux/amd64\n", stderr=""
+                )
+            return at.subprocess.CompletedProcess(
+                command,
+                0,
+                stdout="NAME ID SIZE MODIFIED\nmanager-model abc 1GB 1 day ago\n",
+                stderr="",
+            )
+
+        with patch.object(at.shutil, "which", side_effect=which), patch.object(
+            at.subprocess, "run", side_effect=run
+        ):
+            code = at.cmd_doctor(self.cfg, reporter, argparse.Namespace(ping=False))
+
+        output = "\n".join(reporter.lines)
+        self.assertNotEqual(code, 0)
+        self.assertIn("Go 1.22 or newer is required", output)
+        self.assertIn("worker-model", output)
+        self.assertIn("ollama list", output)
+
+
 class TestTaskParsing(TempProject):
     def test_front_matter_and_expects(self) -> None:
         path = self.cfg.tasks_dir / "P07.md"
@@ -65,7 +117,7 @@ class TestTaskParsing(TempProject):
 
     def test_id_defaults_to_filename_and_title_to_heading(self) -> None:
         path = self.cfg.tasks_dir / "P02.md"
-        path.write_text("# Refactor\n\nBody\n", encoding="utf-8")
+        path.write_text("---\nwork: false\n---\n\n# Refactor\n\nBody\n", encoding="utf-8")
         task = at.Task.from_file(path)
         self.assertEqual(task.id, "p02")
         self.assertEqual(task.title, "Refactor")
@@ -79,15 +131,42 @@ class TestTaskParsing(TempProject):
         )
         self.assertEqual(at.Task.from_file(path).expects, ["work/a.md", "work/b.md"])
 
+    def test_empty_accept_is_rejected_at_load_with_filename(self) -> None:
+        path = self.cfg.tasks_dir / "empty_accept.md"
+        path.write_text("---\nid: p04\naccept:\n---\n\n# Empty accept\n", encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, path.name):
+            at.Task.from_file(path)
+
+    def test_task_without_outputs_accept_or_work_false_is_rejected(self) -> None:
+        path = self.cfg.tasks_dir / "no_gate.md"
+        path.write_text("# No gate\n\nNo output is declared.\n", encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, path.name):
+            at.Task.from_file(path)
+
     def test_discovery_is_naturally_sorted(self) -> None:
         for name in ("p10.md", "p02.md", "p01.md"):
-            (self.cfg.tasks_dir / name).write_text(f"# {name}\n", encoding="utf-8")
+            (self.cfg.tasks_dir / name).write_text(
+                f"---\nwork: false\n---\n# {name}\n", encoding="utf-8"
+            )
         tasks = at.discover_tasks(self.cfg)
         self.assertEqual([t.id for t in tasks], ["p01", "p02", "p10"])
 
+    def test_new_task_scaffold_loads_with_a_required_deliverable(self) -> None:
+        reporter = at.Reporter(self.cfg.logs_dir, quiet=True)
+        code = at.cmd_new_task(
+            self.cfg, reporter, argparse.Namespace(id="p07", title="New task")
+        )
+        self.assertEqual(code, 0)
+        task = at.Task.from_file(self.cfg.tasks_dir / "P07.md")
+        self.assertEqual(task.expects, ["work/p07_output.md"])
+
     def test_duplicate_ids_rejected(self) -> None:
-        (self.cfg.tasks_dir / "p01.md").write_text("---\nid: same\n---\n# a\n", encoding="utf-8")
-        (self.cfg.tasks_dir / "p02.md").write_text("---\nid: same\n---\n# b\n", encoding="utf-8")
+        (self.cfg.tasks_dir / "p01.md").write_text(
+            "---\nid: same\nwork: false\n---\n# a\n", encoding="utf-8"
+        )
+        (self.cfg.tasks_dir / "p02.md").write_text(
+            "---\nid: same\nwork: false\n---\n# b\n", encoding="utf-8"
+        )
         with self.assertRaises(SystemExit):
             at.discover_tasks(self.cfg)
 
@@ -114,11 +193,33 @@ class TestSandbox(TempProject):
         path = self.sandbox.resolve("work/sub/file.md", write=True)
         self.assertTrue(str(path).startswith(str(self.cfg.work_dir)))
 
+    def test_write_file_refuses_ref_and_allows_proteus_worktree(self) -> None:
+        worker = at.WorkerAgent(
+            self.cfg,
+            None,
+            None,
+            self.sandbox,
+            at.Task("p01", self.cfg.tasks_dir / "p01.md", "Path test", ""),
+            at.Reporter(self.cfg.logs_dir, quiet=True),
+            "",
+        )
+        with self.assertRaises(at.ToolError):
+            worker._write_file("ref/README.md", "must stay read-only\n")
+
+        result = worker._write_file("work/proteus/x.go", "package x\n")
+        self.assertIn("wrote work/proteus/x.go", result)
+        self.assertEqual(
+            (self.cfg.work_dir / "proteus" / "x.go").read_text(encoding="utf-8"),
+            "package x\n",
+        )
+
 
 class TestVerification(TempProject):
     def _task(self, expects: list[str] | None = None) -> at.Task:
         path = self.cfg.tasks_dir / "p01.md"
-        path.write_text("# Task\n\nDo something.\n", encoding="utf-8")
+        path.write_text(
+            "---\naccept: echo accepted\n---\n\n# Task\n\nDo something.\n", encoding="utf-8"
+        )
         task = at.Task.from_file(path)
         task.expects = expects or []
         return task
@@ -177,6 +278,24 @@ class TestVerification(TempProject):
         (self.cfg.work_dir / "images" / "variant_01.png").write_bytes(b"\x89PNG\r\n")
         gate = at.verify_task(self.cfg, task, {})
         self.assertTrue(gate.ok, gate.reasons)
+
+    def test_accept_false_fails_with_complete_output_and_log(self) -> None:
+        path = self.cfg.tasks_dir / "p02.md"
+        path.write_text(
+            "---\nid: p02\nexpects:\n  - work/result.txt\naccept: false\n---\n\n# Build\n",
+            encoding="utf-8",
+        )
+        task = at.Task.from_file(path)
+        (self.cfg.work_dir / "result.txt").write_text("real output\n", encoding="utf-8")
+        (self.cfg.logs_dir / task.log_path_name).write_text("evidence\n" * 60, encoding="utf-8")
+
+        gate = at.verify_task(self.cfg, task, {})
+
+        self.assertFalse(gate.ok)
+        self.assertTrue(any("accept failed (1): false" in r for r in gate.reasons), gate.reasons)
+        log = (self.cfg.logs_dir / task.log_path_name).read_text(encoding="utf-8")
+        self.assertIn("$ false", log)
+        self.assertIn("exit 1", log)
 
 
 class TestHelpers(unittest.TestCase):
@@ -259,8 +378,8 @@ class TestSimulatedWorkflow(TempProject):
         self.assertTrue((self.cfg.work_dir / "one.md").is_file())
         self.assertTrue(list((self.cfg.work_dir / "images").glob("*.png")))
 
-    def test_manager_pass_cannot_override_failed_gate(self) -> None:
-        """An optimistic manager verdict must still be blocked by the gate."""
+    def test_manager_pass_cannot_override_failed_accept(self) -> None:
+        """A pass verdict cannot override accept: false with real output and log."""
 
         class PassOnlyManager:
             def __init__(self) -> None:
@@ -275,19 +394,24 @@ class TestSimulatedWorkflow(TempProject):
                 )
 
         class LazyWorker:
-            def __init__(self) -> None:
+            def __init__(self, cfg: at.Config) -> None:
+                self.cfg = cfg
                 self.runs = 0
 
             def chat(self, messages, tools=None, **kwargs):
                 self.runs += 1
+                (self.cfg.work_dir / "result.txt").write_text("complete result\n", encoding="utf-8")
+                (self.cfg.logs_dir / "p01.log").write_text(
+                    "detailed work evidence\n" * 30, encoding="utf-8"
+                )
                 return at.tool_call_message(
-                    "finish_task", {"summary": "trust me, it is done", "status": "done"}
+                    "finish_task", {"summary": "result and log written", "status": "done"}
                 )
 
         class Factory:
             def __init__(self, cfg: at.Config) -> None:
                 self.cfg = cfg
-                self.worker = LazyWorker()
+                self.worker = LazyWorker(cfg)
 
             def __call__(self, role: str, task: at.Task):
                 if role == "manager":
@@ -300,7 +424,9 @@ class TestSimulatedWorkflow(TempProject):
         (self.root / "manager.md").write_text("# manager\n", encoding="utf-8")
         (self.root / "worker.md").write_text("# worker\n", encoding="utf-8")
         (self.cfg.tasks_dir / "p01.md").write_text(
-            "---\nid: p01\ntitle: Unverifiable\n---\n\n# Unverifiable\n", encoding="utf-8"
+            "---\nid: p01\ntitle: Rejected by acceptance\n"
+            "expects:\n  - work/result.txt\naccept: false\n---\n\n# Acceptance check\n",
+            encoding="utf-8",
         )
         factory = Factory(self.cfg)
         reporter = at.Reporter(self.cfg.logs_dir, quiet=True)
@@ -309,7 +435,9 @@ class TestSimulatedWorkflow(TempProject):
 
         self.assertEqual(outcomes[0].status, "failed")
         self.assertEqual(outcomes[0].attempts, self.cfg.max_task_attempts)
-        self.assertIn("log file", outcomes[0].notes)
+        self.assertIn("accept failed (1): false", outcomes[0].notes)
+        self.assertTrue((self.cfg.work_dir / "result.txt").is_file())
+        self.assertIn("$ false", (self.cfg.logs_dir / "p01.log").read_text(encoding="utf-8"))
         self.assertEqual(factory.worker.runs, self.cfg.max_task_attempts)
 
 

@@ -18,7 +18,14 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import agent_team as at  # noqa: E402
 
 STEPS = 8  # file-writing rounds before the log + finish (10 rounds in total)
-LOG = "# Long build log\n\n" + "\n".join(f"- step {i}: wrote work/step{i}.txt" for i in range(STEPS)) + "\n"
+LOG = (
+    "# Long build log\n\n## Steps\n"
+    + "\n".join(f"- step {i}: wrote work/step{i}.txt and checked the contents" for i in range(STEPS))
+    + "\n\n## Verification\n"
+    "- Confirmed every intermediate file was written under work/.\n"
+    "- Rechecked the final expected file and recorded the build evidence.\n"
+    "- The worker resumed from its saved conversation and completed the same task.\n"
+)
 
 
 class LongWorker:

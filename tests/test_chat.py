@@ -32,10 +32,15 @@ LOG_BODY = (
     "# Build log\n\n"
     "## What was done\n"
     "- Read the request and the existing work/ directory.\n"
-    "- Wrote work/hello.py, a small script that prints a greeting.\n\n"
+    "- Wrote work/hello.py, a small script that prints a greeting.\n"
+    "- Kept the implementation limited to the requested standard-library script.\n\n"
     "## Verification\n"
-    "- Inspected the written file; it contains the expected print statement.\n\n"
-    "## Files\n- work/hello.py\n"
+    "- Inspected the written file; it contains the expected print statement.\n"
+    "- Checked the output path and confirmed the deliverable exists in work/.\n"
+    "- Reviewed the final contents for accidental extra files or unrelated changes.\n"
+    "- The output is deterministic and prints one greeting followed by a newline.\n\n"
+    "## Files\n- work/hello.py — greeting script\n\n"
+    "## Limitations\n- This scripted test validates the tool and verification workflow; it does not make network calls.\n"
 )
 
 # A tool-call trail line exactly as `run` prints it:
