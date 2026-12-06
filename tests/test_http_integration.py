@@ -194,9 +194,16 @@ class Handler(BaseHTTPRequestHandler):
                 {
                     "content": (
                         "# Task p01 mock log\n\n"
-                        "- Inspected ref/master.png\n"
-                        "- Generated work/images/variant_01.png from the master\n"
-                        "- Verified the file exists\n"
+                        "## Steps\n"
+                        "- Inspected ref/master.png and kept the source unchanged.\n"
+                        "- Generated work/images/variant_01.png from the master.\n"
+                        "- Wrote a short note describing the generated deliverable.\n\n"
+                        "## Verification\n"
+                        "- Verified the generated PNG exists at the requested path.\n"
+                        "- Confirmed the file has image bytes and is non-empty.\n"
+                        "- Checked that the work directory contains the expected output.\n"
+                        "- Confirmed no files were written outside work/ or logs/.\n\n"
+                        "## Result\nThe mock integration task completed with its output recorded.\n"
                     )
                 },
                 "call_w3",
@@ -581,7 +588,7 @@ class TestHttpIntegration(unittest.TestCase):
         cfg = build_project(root, server.base_url, "images")
         for extra in ("p02", "p03"):
             (root / "tasks" / f"{extra}.md").write_text(
-                f"---\nid: {extra}\ntitle: extra\n---\n\n# extra\n", encoding="utf-8"
+                f"---\nid: {extra}\ntitle: extra\nwork: false\n---\n\n# extra\n", encoding="utf-8"
             )
         reporter = at.Reporter(cfg.logs_dir, quiet=True)
         orchestrator = at.Orchestrator(cfg, reporter, at.ClientFactory(cfg, reporter))

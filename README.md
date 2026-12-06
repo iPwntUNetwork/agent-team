@@ -88,10 +88,12 @@ server, LM Studio, Azure-style proxies… See `example.env` for every option
    reason, and never lets the manager "explain away" an outage.
 6. **The verdict is not the only gate.** Deterministic checks run after every
    attempt:
-   - `logs/<id>.log` exists and is at least `MIN_LOG_BYTES` (default 120) of
+   - `logs/<id>.log` exists and is at least `MIN_LOG_BYTES` (default 400) of
      real content;
    - `work/` contains new or changed files (unless `REQUIRE_WORK_OUTPUT=false`);
-   - every `expects:` path from the task front matter exists.
+   - every `expects:` path from the task front matter exists;
+   - a task's `accept:` command exits successfully, when configured (its output
+     is appended to the task log; tasks expecting Go files also run `go vet ./...`).
    A failed gate forces a retry even if the manager said `pass`.
 7. On success the next task starts in a fresh manager session that sees what
    has already been completed. On failure the workflow halts by default
@@ -159,9 +161,13 @@ expects:
 
 - **File name** sets the order; the **id** (front matter, else file stem,
   lowercased) names the log: `p01` → `logs/p01.log`. Keep one log per task.
-- `expects:` is optional; it pins required deliverables (glob patterns,
-  relative to the project root). Without it, any new/changed file in `work/`
-  passes the gate.
+- `expects:` pins required deliverables (glob patterns, relative to the project
+  root). A task must declare `expects:`, a non-empty `accept:` command, or
+  `work: false` in front matter.
+- `accept:` is a shell command run from the project root with the
+  `ACCEPT_TIMEOUT` limit; its output is appended to the task log. Tasks that
+  expect Go files also run `go vet ./...` from `work/`.
+- Without `expects:`, any new/changed file in `work/` passes the output check.
 - Everything else is free-form instruction text — that is the prompt the worker
   sees. Be explicit about deliverables, constraints and acceptance criteria.
 - `work: false` in front matter disables the "must produce work output" rule

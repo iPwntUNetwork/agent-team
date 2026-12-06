@@ -396,7 +396,8 @@ class Config:
     max_rounds_manager: int = 20
     max_rounds_worker: int = 40
     max_task_attempts: int = 2
-    min_log_bytes: int = 120
+    min_log_bytes: int = 400
+    accept_timeout: float = 300.0
     require_work_output: bool = True
     continue_on_failure: bool = False
     allow_shell: bool = True
@@ -450,7 +451,8 @@ class Config:
             max_rounds_manager=max(1, env_int("MANAGER_MAX_ROUNDS", 20)),
             max_rounds_worker=max(1, env_int("WORKER_MAX_ROUNDS", 40)),
             max_task_attempts=max(1, env_int("MAX_TASK_ATTEMPTS", 2)),
-            min_log_bytes=env_int("MIN_LOG_BYTES", 120),
+            min_log_bytes=env_int("MIN_LOG_BYTES", 400),
+            accept_timeout=env_float("ACCEPT_TIMEOUT", 300.0),
             require_work_output=env_bool("REQUIRE_WORK_OUTPUT", True),
             continue_on_failure=env_bool("CONTINUE_ON_FAILURE", False),
             allow_shell=env_bool("ALLOW_SHELL", True),
@@ -494,6 +496,8 @@ class Config:
             f"{self.image.base_url or '(unset)'} mode={self.image.mode}",
             "",
             f"{'attempts'.ljust(w)} {self.max_task_attempts}",
+            f"{'min log bytes'.ljust(w)} {self.min_log_bytes}",
+            f"{'accept timeout'.ljust(w)} {self.accept_timeout:g}s",
             f"{'worker rounds'.ljust(w)} {self.max_rounds_worker}",
             f"{'manager rounds'.ljust(w)} {self.max_rounds_manager}",
             f"{'worker checkpoints'.ljust(w)} {'on' if self.worker_checkpoints else 'off'}",
@@ -1656,6 +1660,16 @@ class Task:
         elif isinstance(raw_expects, list):
             expects = [str(p).strip() for p in raw_expects if str(p).strip()]
 
+        raw_accept = meta.get("accept")
+        accept_command = raw_accept.strip() if isinstance(raw_accept, str) else ""
+        if "accept" in meta and not accept_command:
+            raise ValueError(f"{path}: 'accept' must be a non-empty command")
+        work_disabled = str(meta.get("work") or "").strip().lower() == "false"
+        if not expects and not accept_command and not work_disabled:
+            raise ValueError(
+                f"{path}: task must define 'expects', a non-empty 'accept', or 'work: false'"
+            )
+
         title = str(meta.get("title") or "").strip()
         if not title:
             heading = re.search(r"^#\s+(.+)$", body, re.M)
@@ -2803,6 +2817,48 @@ def _expects_problems(cfg: Config, task: Task) -> list[str]:
     return reasons
 
 
+def _accept_problems(cfg: Config, task: Task, log_path: Path) -> list[str]:
+    """Run the task's accept command; append its output to the log."""
+    reasons: list[str] = []
+    cmd = str(task.meta.get("accept") or "").strip()
+    if cmd:
+        try:
+            proc = subprocess.run(
+                cmd,
+                shell=True,
+                cwd=str(cfg.root),
+                capture_output=True,
+                text=True,
+                timeout=cfg.accept_timeout,
+            )
+        except subprocess.TimeoutExpired:
+            reasons.append(f"accept timed out after {cfg.accept_timeout:.0f}s: {cmd}")
+        else:
+            try:
+                with log_path.open("a", encoding="utf-8") as fh:
+                    fh.write(f"\n$ {cmd}\nexit {proc.returncode}\n")
+                    fh.write((proc.stdout or "")[-4000:])
+                    fh.write((proc.stderr or "")[-4000:])
+            except OSError:
+                pass
+            if proc.returncode != 0:
+                reasons.append(f"accept failed ({proc.returncode}): {cmd}")
+
+    if cmd and any(p.startswith("work/") and p.endswith(".go") for p in task.expects):
+        vet = subprocess.run(
+            "go vet ./...",
+            shell=True,
+            cwd=str(cfg.work_dir),
+            capture_output=True,
+            text=True,
+            timeout=cfg.accept_timeout,
+        )
+        if vet.returncode != 0:
+            reasons.append("go vet failed:\n" + (vet.stderr or "")[-2000:])
+
+    return reasons
+
+
 def verify_task(cfg: Config, task: Task, before: dict[str, tuple[int, int]]) -> GateResult:
     reasons = _log_problems(cfg, task)
     log_path = cfg.logs_dir / task.log_path_name
@@ -2812,12 +2868,13 @@ def verify_task(cfg: Config, task: Task, before: dict[str, tuple[int, int]]) -> 
         rel for rel, meta in after.items() if before.get(rel) != meta
     )
 
-    if cfg.require_work_output and task.meta.get("work", "true") != "false":
+    if cfg.require_work_output and str(task.meta.get("work", "true")).strip().lower() != "false":
         if task.expects:
             reasons.extend(_expects_problems(cfg, task))
         elif not changed:
             reasons.append("no new or changed files in work/")
 
+    reasons.extend(_accept_problems(cfg, task, log_path))
     return GateResult(not reasons, reasons, changed, log_path)
 
 
@@ -3686,7 +3743,10 @@ class SimulatedLLM:
                 "  1. Loaded the task definition from tasks/.\n"
                 "  2. Inspected the available reference files in ref/.\n"
                 "  3. Produced the deliverable listed below.\n"
+                "  4. Captured the expected output paths for the deterministic gate.\n"
                 f"- Deliverables: {', '.join(path for path, _ in self._simulated_outputs())}\n"
+                "- Verification: the runner checks the log, work output, and any task acceptance command.\n"
+                "- Limitation: simulation output is a placeholder and does not prove production code works.\n"
                 "- Result: success (simulation mode)\n"
             )
             return tool_call_message("write_log", {"content": body})
@@ -4013,6 +4073,71 @@ def cmd_doctor(cfg: Config, reporter: Reporter, args: argparse.Namespace) -> int
         reporter.raw(f"  {marker} prompt   {path}  ({'found' if exists else 'MISSING'})")
         issues += 0 if exists else 1
 
+    go_executable = shutil.which("go")
+    if not go_executable:
+        reporter.raw(f"  {red('✗')} go is not installed or not found on PATH")
+        issues += 1
+    else:
+        try:
+            go_proc = subprocess.run(
+                [go_executable, "version"], capture_output=True, text=True, timeout=10
+            )
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            reporter.raw(f"  {red('✗')} could not run go version: {exc}")
+            issues += 1
+        else:
+            go_version_text = (go_proc.stdout or go_proc.stderr or "").strip()
+            match = re.search(r"\bgo(\d+)\.(\d+)(?:\.(\d+))?", go_version_text)
+            if go_proc.returncode != 0:
+                reporter.raw(f"  {red('✗')} go version failed: {go_version_text or go_proc.returncode}")
+                issues += 1
+            elif not match:
+                reporter.raw(f"  {red('✗')} could not parse Go version: {go_version_text or '(no output)'}")
+                issues += 1
+            elif (int(match.group(1)), int(match.group(2))) < (1, 22):
+                reporter.raw(f"  {red('✗')} Go 1.22 or newer is required (found {match.group(0)})")
+                issues += 1
+            else:
+                reporter.raw(f"  {green('✓')} Go {match.group(0)[2:]} on PATH")
+
+    ollama_executable = shutil.which("ollama")
+    if not ollama_executable:
+        reporter.raw(f"  {red('✗')} ollama is not installed or not found on PATH")
+        issues += 1
+    else:
+        try:
+            ollama_proc = subprocess.run(
+                [ollama_executable, "list"], capture_output=True, text=True, timeout=15
+            )
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            reporter.raw(f"  {red('✗')} could not run ollama list: {exc}")
+            issues += 1
+        else:
+            ollama_output = (ollama_proc.stdout or ollama_proc.stderr or "").strip()
+            if ollama_proc.returncode != 0:
+                reporter.raw(f"  {red('✗')} ollama list failed: {ollama_output or ollama_proc.returncode}")
+                issues += 1
+            else:
+                rows = [line.split() for line in ollama_output.splitlines() if line.split()]
+                if rows and rows[0][0].lower() == "name":
+                    rows = rows[1:]
+                installed_models = {row[0] for row in rows}
+                missing_models = [
+                    agent.model
+                    for agent in (cfg.manager, cfg.worker)
+                    if agent.model and agent.model not in installed_models
+                ]
+                if missing_models:
+                    reporter.raw(
+                        f"  {red('✗')} configured model(s) missing from ollama list: "
+                        + ", ".join(missing_models)
+                    )
+                    issues += len(missing_models)
+                else:
+                    reporter.raw(
+                        f"  {green('✓')} configured manager and worker models present in ollama list"
+                    )
+
     tasks = discover_tasks(cfg)
     reporter.raw("")
     reporter.raw(f"  tasks discovered: {len(tasks)}")
@@ -4150,9 +4275,9 @@ def cmd_new_task(cfg: Config, reporter: Reporter, args: argparse.Namespace) -> i
     body = f"""---
 id: {task_id}
 title: {title}
-# Optional: files that must exist after the task (relative to the project root).
-# expects:
-#   - work/{task_id}_output.md
+# Replace this placeholder with the task's actual required deliverables.
+expects:
+  - work/{task_id}_output.md
 ---
 
 # {title}
@@ -4209,10 +4334,16 @@ def cmd_selftest(cfg: Config, reporter: Reporter, args: argparse.Namespace) -> i
         (root / "ref" / "note.txt").write_text("reference material\n", encoding="utf-8")
         for name, title in (("p01", "First simulated task"), ("p02", "Second simulated task")):
             (root / "tasks" / f"{name}.md").write_text(
-                f"---\nid: {name}\ntitle: {title}\n---\n\n# {title}\n\n"
-                "Produce a short markdown note in work/ and log the process.\n",
+                f"---\nid: {name}\ntitle: {title}\nexpects:\n  - work/{name}_simulated.md\n---\n\n"
+                f"# {title}\n\nProduce a short markdown note in work/ and log the process.\n",
                 encoding="utf-8",
             )
+        (root / "tasks" / "p03.md").write_text(
+            "---\nid: p03\ntitle: Reject a failing accept command\n"
+            "expects:\n  - work/p03_simulated.md\naccept: false\n---\n\n"
+            "# Deliberate gate failure\n\nThe worker writes output, but the accept command fails.\n",
+            encoding="utf-8",
+        )
         for prompt_name in ("manager.md", "worker.md"):
             src = cfg.root / prompt_name
             if src.is_file():
@@ -4236,20 +4367,41 @@ def cmd_selftest(cfg: Config, reporter: Reporter, args: argparse.Namespace) -> i
         outcomes = orchestrator.run(discover_tasks(test_cfg))
 
         failures: list[str] = []
-        for outcome in outcomes:
+        by_id = {outcome.task.id: outcome for outcome in outcomes}
+        for task_id in ("p01", "p02"):
+            outcome = by_id.get(task_id)
+            if outcome is None:
+                failures.append(f"{task_id} did not run")
+                continue
             if outcome.status != "done":
-                failures.append(f"{outcome.task.id} status={outcome.status} notes={outcome.notes}")
-            log = root / "logs" / f"{outcome.task.id}.log"
+                failures.append(f"{task_id} status={outcome.status} notes={outcome.notes}")
+            log = root / "logs" / f"{task_id}.log"
             if not log.is_file() or log.stat().st_size < test_cfg.min_log_bytes:
-                failures.append(f"{outcome.task.id} log missing or too small")
-            work = root / "work" / f"{outcome.task.id}_simulated.md"
+                failures.append(f"{task_id} log missing or too small")
+            work = root / "work" / f"{task_id}_simulated.md"
             if not work.is_file():
-                failures.append(f"{outcome.task.id} work output missing")
+                failures.append(f"{task_id} work output missing")
+
+        rejected = by_id.get("p03")
+        if rejected is None:
+            failures.append("p03 accept:false task did not run")
+        else:
+            if rejected.status != "failed":
+                failures.append(f"p03 expected gate failure, got {rejected.status}")
+            if "accept failed (1): false" not in rejected.notes:
+                failures.append(f"p03 failure did not cite the accept command: {rejected.notes}")
+            log = root / "logs" / "p03.log"
+            if not log.is_file() or log.stat().st_size < test_cfg.min_log_bytes:
+                failures.append("p03 log missing or too small")
+            elif "$ false" not in log.read_text(encoding="utf-8"):
+                failures.append("p03 log does not contain the accept command output")
+            if not (root / "work" / "p03_simulated.md").is_file():
+                failures.append("p03 work output missing despite the failing accept command")
         if failures:
             for failure in failures:
                 reporter.error(failure)
             return 1
-    reporter.ok(f"selftest passed — {len(outcomes)} task(s) ran through the full pipeline")
+    reporter.ok("selftest passed — normal tasks verified and accept:false correctly failed the gate")
     return 0
 
 
